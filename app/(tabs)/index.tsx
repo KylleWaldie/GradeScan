@@ -14,9 +14,9 @@ import {
 import * as ImagePicker from 'expo-image-picker';
 import axios from 'axios';
 
-// ── Config ─────────────────────────────────────────────────────────────────────
+// Config 
 const API_URL = 'https://enderbearer-pokegrader.hf.space';
-// ──────────────────────────────────────────────────────────────────────────────
+
 
 const PSA_COLORS = {
   1:  '#FF3B3B',
@@ -32,12 +32,12 @@ const PSA_COLORS = {
 };
 
 export default function App() {
-  const [image, setImage]       = useState(null);
-  const [result, setResult]     = useState(null);
-  const [loading, setLoading]   = useState(false);
-  const [error, setError]       = useState(null);
-  const fadeAnim                = useRef(new Animated.Value(0)).current;
-  const scaleAnim               = useRef(new Animated.Value(0.8)).current;
+  const [image, setImage] = useState(null);
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const scaleAnim = useRef(new Animated.Value(0.8)).current;
 
   const animateResult = () => {
     Animated.parallel([
