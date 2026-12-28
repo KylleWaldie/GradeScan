@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState } from 'react';
 import {
   View,
   Text,
@@ -10,8 +10,10 @@ import {
   Animated,
   Platform,
   StatusBar,
+  useAnimatedValue,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
+import { File } from 'expo-file-system';
 
 // Config
 const API_URL = 'https://enderbearer-pokegrader.hf.space';
@@ -60,16 +62,18 @@ function getDeviceId(): string {
 }
 const SESSION_ID = makeId();
 
-// Add a photo to the upload. Phones upload by file URI; browsers need the image as a Blob.
+// Add a photo to the upload. Browsers need the image as a Blob. On phones, Expo's fetch (SDK 58+)
+// no longer accepts React Native's { uri, name, type } parts, so the photo's bytes are read with
+// expo-file-system and passed as a part that has name, type and bytes().
 async function appendImage(form: FormData, field: Side, uri: string) {
   if (Platform.OS === 'web') {
     const blob = await (await fetch(uri)).blob();
     form.append(field, blob, `${field}.jpg`);
   } else {
-    const name = uri.split('/').pop() || `${field}.jpg`;
-    const ext = /\.(\w+)$/.exec(name)?.[1]?.toLowerCase();
+    const file = new File(uri);
+    const ext = /\.(\w+)$/.exec(file.name)?.[1]?.toLowerCase();
     const type = ext === 'png' ? 'image/png' : 'image/jpeg';
-    form.append(field, { uri: Platform.OS === 'android' ? uri : uri.replace('file://', ''), name, type } as any);
+    form.append(field, { name: `${field}.${ext === 'png' ? 'png' : 'jpg'}`, type, bytes: () => file.bytes() } as any);
   }
 }
 
@@ -79,8 +83,8 @@ export default function App() {
   const [result, setResult] = useState<GradeResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const fadeAnim = useRef(new Animated.Value(0)).current;
-  const scaleAnim = useRef(new Animated.Value(0.8)).current;
+  const fadeAnim = useAnimatedValue(0);
+  const scaleAnim = useAnimatedValue(0.8);
 
   const animateResult = () => {
     Animated.parallel([
@@ -153,7 +157,8 @@ export default function App() {
       if (err?.name === 'AbortError') {
         setError('Request timed out. The server may be waking up; try again in a minute.');
       } else {
-        setError('Could not connect to the grading server. Check your internet connection.');
+        console.warn('Grading request failed:', err);
+        setError(`Could not connect to the grading server. Check your internet connection. (${err?.message ?? err})`);
       }
     } finally {
       clearTimeout(timer);
@@ -208,7 +213,7 @@ export default function App() {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#0A0A0F" />
+      <StatusBar barStyle="light-content" />
 
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
 
