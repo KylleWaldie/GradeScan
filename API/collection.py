@@ -12,12 +12,13 @@ Account, collection and PSA-report endpoints. All of them need a logged-in user.
     DELETE /collection/{id}             remove a card and its photos
     POST   /collection/{id}/report      report the real PSA grade (cert number + grade)
 
-    GET    /cards/search?q=&number=     search the TCGdex catalog (no login needed)
+    GET    /cards/search?q=&number=&set=  search the TCGdex catalog (no login needed)
 
 Every query includes user_id, so one user can never see or change another user's cards.
 """
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Literal, Optional
 
 import boto3
@@ -119,13 +120,22 @@ def list_collection(status: Optional[Literal["raw", "sent_to_psa", "graded"]] = 
                     user: User = Depends(require_user)):
     with connect() as conn:
         rows = conn.execute("""
-            SELECT c.*, s.final_grade, s.grade_low, s.grade_high
+            SELECT c.*, s.final_grade, s.grade_low, s.grade_high, s.front_s3_key AS scan_front_key, r.psa_grade
             FROM cards c
-            LEFT JOIN LATERAL (SELECT final_grade, grade_low, grade_high FROM scans
+            LEFT JOIN LATERAL (SELECT final_grade, grade_low, grade_high, front_s3_key FROM scans
                                WHERE card_id = c.id ORDER BY created_at DESC LIMIT 1) s ON TRUE
+            LEFT JOIN LATERAL (SELECT psa_grade FROM grade_reports
+                               WHERE card_id = c.id ORDER BY created_at DESC LIMIT 1) r ON TRUE
             WHERE c.user_id = %s AND (%s::text IS NULL OR c.status = %s)
             ORDER BY c.created_at DESC""", (user.id, status, status)).fetchall()
-    return [_card_out(r, r) for r in rows]
+    out = []
+    for row in rows:
+        card = _card_out(row, row)
+        # No photo from when it was added? Show the latest graded photo instead
+        card["front_photo_url"] = card["front_photo_url"] or storage.photo_url(row["scan_front_key"])
+        card["psa_grade"] = float(row["psa_grade"]) if row["psa_grade"] is not None else None   # the real grade, if reported
+        out.append(card)
+    return out
 
 
 @router.post("/collection", status_code=201)
@@ -260,14 +270,25 @@ def report_grade(card_id: str,
 
 # ── Catalog search (no login needed) ───────────────────────────────────────────
 @router.get("/cards/search")
-def search_cards(q: str, number: Optional[str] = None) -> List[dict]:
-    """Type-to-search, for when the scan can't identify a card."""
+def search_cards(q: str, number: Optional[str] = None, set: Optional[str] = None) -> List[dict]:
+    """Type-to-search, for when the scan can't identify a card. `set` narrows by part of the set name."""
     if len(q.strip()) < 2:
         raise HTTPException(status_code=400, detail="Type at least 2 letters")
     try:
-        results = catalog.search(q.strip(), number.strip() if number else None)
+        results = catalog.search(q.strip(), number.strip() if number else None,
+                                 set_name=set.strip() if set and set.strip() else None)
     except Exception as e:
         print(f"TCGdex search failed: {e}")
         raise HTTPException(status_code=502, detail="The card catalog isn't responding; try again")
-    return [{"catalog_id": r["id"], "name": r["name"], "number": r.get("localId"),
-             "image_url": r.get("image_url")} for r in results]
+
+    # The search list has no set names, and many cards share a name, so look up each result's set
+    # (in parallel; TCGdex answers are cached for a day)
+    def set_name(r):
+        try:
+            return (catalog.card_details(r["id"]) or {}).get("set_name")
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        sets = list(pool.map(set_name, results))
+    return [{"catalog_id": r["id"], "name": r["name"], "number": r.get("localId"), "set_name": s,
+             "image_url": r.get("image_url")} for r, s in zip(results, sets)]

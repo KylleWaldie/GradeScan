@@ -67,11 +67,14 @@ def card_details(card_id: str) -> Optional[dict]:
     }
 
 
-def search(name: str, number: Optional[str] = None, limit: int = 20) -> List[dict]:
-    """Search TCGdex by name, optionally narrowed by card number. Returns brief results."""
+def search(name: str, number: Optional[str] = None, limit: int = 20, set_name: Optional[str] = None) -> List[dict]:
+    """Search TCGdex by name, optionally narrowed by card number and part of the set name
+    (e.g. "30th" or "celebrations"). Returns brief results."""
     params = {"name": name, "pagination:page": 1, "pagination:itemsPerPage": limit}
     if number:
         params["localId"] = number
+    if set_name:
+        params["set.name"] = f"like:{set_name}"
     results = _get("/cards", params) or []
     for r in results:
         if r.get("image"):

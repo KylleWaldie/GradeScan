@@ -59,7 +59,9 @@ services:
       AWS_REGION: us-east-2
       AWS_ACCESS_KEY_ID: local                       # S3Mock accepts anything; real keys are Space secrets
       AWS_SECRET_ACCESS_KEY: local
-      DEV_AUTH: "1"
+      COGNITO_USER_POOL_ID: us-east-2_43791duql      # public IDs, safe in code
+      COGNITO_CLIENT_ID: 6kfg80vhdjjo8vggu48k3dltev
+      DEV_AUTH: "1"                                  # still allows dev-<name> logins locally
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     volumes:
       - ${MODEL_DIR_HOST:-../GradeScan App files/model}:/app/model:ro   # model files stay out of the image

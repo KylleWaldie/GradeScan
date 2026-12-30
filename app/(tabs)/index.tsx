@@ -1,3 +1,4 @@
+import { router, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
 import {
   View,
@@ -9,82 +10,29 @@ import {
   ScrollView,
   Animated,
   Platform,
-  StatusBar,
-  useAnimatedValue,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
-import { File } from 'expo-file-system';
 
-// Config
-const API_URL = 'https://enderbearer-pokegrader.hf.space';
-const REQUEST_TIMEOUT_MS = 90000;   // Sonnet usually answers in a few seconds; the Space may need to wake up
+import { api, appendImage } from '@/lib/api';
+import { useAuth } from '@/lib/auth';
+import { getPhoto } from '@/lib/photos';
+import { PSA_COLORS } from '@/lib/theme';
+import type { GradeResult } from '@/lib/types';
 
 type Side = 'front' | 'back';
 
-type GradeResult = {
-  grade: number;
-  grade_low: number;
-  grade_high: number;
-  model_grade: number;
-  sonnet_grade: number | null;
-  subscores: { centering: number; corners: number; edges: number; surface: number } | null;
-  used_back: boolean;
-  sonnet_used: boolean;
-  note: string | null;
-  message: string;
-};
-
-const PSA_COLORS: Record<number, string> = {
-  1:  '#FF3B3B',
-  2:  '#FF6B3B',
-  3:  '#FF9F3B',
-  4:  '#FFD23B',
-  5:  '#FFEF3B',
-  6:  '#C8FF3B',
-  7:  '#6BFF6B',
-  8:  '#3BFFC8',
-  9:  '#3BC8FF',
-  10: '#B388FF',
-};
-
-// One random ID per install (web) or per launch (phone), so the server's daily limit counts per device
-const makeId = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
-function getDeviceId(): string {
-  if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
-    let id = localStorage.getItem('gradescan_device_id');
-    if (!id) {
-      id = makeId();
-      localStorage.setItem('gradescan_device_id', id);
-    }
-    return id;
-  }
-  return SESSION_ID;
-}
-const SESSION_ID = makeId();
-
-// Add a photo to the upload. Browsers need the image as a Blob. On phones, Expo's fetch (SDK 58+)
-// no longer accepts React Native's { uri, name, type } parts, so the photo's bytes are read with
-// expo-file-system and passed as a part that has name, type and bytes().
-async function appendImage(form: FormData, field: Side, uri: string) {
-  if (Platform.OS === 'web') {
-    const blob = await (await fetch(uri)).blob();
-    form.append(field, blob, `${field}.jpg`);
-  } else {
-    const file = new File(uri);
-    const ext = /\.(\w+)$/.exec(file.name)?.[1]?.toLowerCase();
-    const type = ext === 'png' ? 'image/png' : 'image/jpeg';
-    form.append(field, { name: `${field}.${ext === 'png' ? 'png' : 'jpg'}`, type, bytes: () => file.bytes() } as any);
-  }
-}
-
 export default function App() {
+  // Opened from a card in the collection ("Grade it now"): the grade is saved to that card
+  const params = useLocalSearchParams<{ cardId?: string; cardName?: string }>();
+  const cardId = params.cardId || null;
+  const { status } = useAuth();
   const [photos, setPhotos] = useState<Record<Side, string | null>>({ front: null, back: null });
   const [activeSide, setActiveSide] = useState<Side>('front');
   const [result, setResult] = useState<GradeResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const fadeAnim = useAnimatedValue(0);
-  const scaleAnim = useAnimatedValue(0.8);
+  // Created once and kept (useState instead of useAnimatedValue, which react-native-web doesn't have)
+  const [fadeAnim] = useState(() => new Animated.Value(0));
+  const [scaleAnim] = useState(() => new Animated.Value(0.8));
 
   const animateResult = () => {
     Animated.parallel([
@@ -106,24 +54,13 @@ export default function App() {
     if (activeSide === 'front' && !photos.back) setActiveSide('back');   // go straight on to the back
   };
 
-  const pickFromGallery = async () => {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== 'granted') {
-      setError('Permission to access gallery was denied');
-      return;
+  const choosePhoto = async (source: 'camera' | 'gallery') => {
+    try {
+      const uri = await getPhoto(source);
+      if (uri) setPhoto(uri);
+    } catch (err: any) {
+      setError(err.message);
     }
-    const picked = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, quality: 1 });
-    if (!picked.canceled) setPhoto(picked.assets[0].uri);
-  };
-
-  const takePhoto = async () => {
-    const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') {
-      setError('Permission to access camera was denied');
-      return;
-    }
-    const picked = await ImagePicker.launchCameraAsync({ allowsEditing: true, quality: 1 });
-    if (!picked.canceled) setPhoto(picked.assets[0].uri);
   };
 
   const gradeCard = async () => {
@@ -131,39 +68,24 @@ export default function App() {
     setLoading(true);
     setError(null);
     setResult(null);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const form = new FormData();
       await appendImage(form, 'front', photos.front);
       if (photos.back) await appendImage(form, 'back', photos.back);
-
-      // No Content-Type header: fetch adds the multipart boundary itself
-      const response = await fetch(`${API_URL}/grade`, {
-        method: 'POST',
-        body: form,
-        headers: { 'X-Device-ID': getDeviceId() },
-        signal: controller.signal,
-      });
-      const data = await response.json().catch(() => null);
-      if (!response.ok) {
-        setError(`Grading failed: ${data?.detail ?? response.status}`);
-        return;
-      }
-      setResult(data as GradeResult);
+      if (cardId) form.append('card_id', cardId);
+      setResult(await api<GradeResult>('/grade', { method: 'POST', form }));
       animateResult();
     } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        setError('Request timed out. The server may be waking up; try again in a minute.');
-      } else {
-        console.warn('Grading request failed:', err);
-        setError(`Could not connect to the grading server. Check your internet connection. (${err?.message ?? err})`);
-      }
+      setError(err.message);
     } finally {
-      clearTimeout(timer);
       setLoading(false);
     }
+  };
+
+  // Stop grading for the collection card and go back to plain grading
+  const leaveCard = () => {
+    reset();
+    router.setParams({ cardId: '', cardName: '' });
   };
 
   const reset = () => {
@@ -213,8 +135,6 @@ export default function App() {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="light-content" />
-
       <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
 
         {/* Header */}
@@ -224,6 +144,19 @@ export default function App() {
           <View style={styles.headerLine} />
         </View>
 
+        {/* Grading a card from the collection */}
+        {cardId && (
+          <View style={styles.cardBanner}>
+            <Text style={styles.cardBannerText}>
+              Grading <Text style={{ fontWeight: '800', color: '#FFFFFF' }}>{params.cardName || 'your card'}</Text>.
+              The grade and photos will be saved to it.
+            </Text>
+            <TouchableOpacity onPress={leaveCard}>
+              <Text style={styles.cardBannerLink}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* Front and back photos */}
         <View style={styles.slotRow}>{(['front', 'back'] as Side[]).map(renderSlot)}</View>
         <Text style={styles.hint}>
@@ -232,12 +165,12 @@ export default function App() {
 
         {/* Action Buttons */}
         <View style={styles.buttonRow}>
-          <TouchableOpacity style={styles.actionButton} onPress={takePhoto}>
+          <TouchableOpacity style={styles.actionButton} onPress={() => choosePhoto('camera')}>
             <Text style={styles.buttonIcon}>📷</Text>
             <Text style={styles.buttonLabel}>Camera</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity style={styles.actionButton} onPress={pickFromGallery}>
+          <TouchableOpacity style={styles.actionButton} onPress={() => choosePhoto('gallery')}>
             <Text style={styles.buttonIcon}>🖼️</Text>
             <Text style={styles.buttonLabel}>Gallery</Text>
           </TouchableOpacity>
@@ -301,7 +234,21 @@ export default function App() {
               An estimate from photos, not an official grade. GradeScan is not affiliated with PSA.
             </Text>
 
-            <TouchableOpacity style={styles.resetButton} onPress={reset}>
+            {cardId ? (
+              <>
+                {result.scan_id && <Text style={styles.saved}>Saved to {params.cardName || 'your card'} ✓</Text>}
+                <TouchableOpacity style={[styles.saveButton]} onPress={() => { leaveCard(); router.push({ pathname: '/card/[id]', params: { id: cardId } }); }}>
+                  <Text style={styles.saveButtonText}>BACK TO THE CARD</Text>
+                </TouchableOpacity>
+              </>
+            ) : status === 'signedIn' ? (
+              <TouchableOpacity style={styles.saveButton}
+                onPress={() => router.push({ pathname: '/scan', params: { front: photos.front ?? '', back: photos.back ?? '' } })}>
+                <Text style={styles.saveButtonText}>ADD TO MY COLLECTION</Text>
+              </TouchableOpacity>
+            ) : null}
+
+            <TouchableOpacity style={styles.resetButton} onPress={cardId ? leaveCard : reset}>
               <Text style={styles.resetButtonText}>GRADE ANOTHER CARD</Text>
             </TouchableOpacity>
           </Animated.View>
@@ -546,6 +493,46 @@ const styles = StyleSheet.create({
     fontSize: 11,
     textAlign: 'center',
     marginBottom: 20,
+  },
+  cardBanner: {
+    backgroundColor: '#B388FF1A',
+    borderColor: '#B388FF55',
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  cardBannerText: {
+    color: '#AAAACC',
+    fontSize: 13,
+    flex: 1,
+  },
+  cardBannerLink: {
+    color: '#B388FF',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  saved: {
+    color: '#6BFF6B',
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 12,
+  },
+  saveButton: {
+    backgroundColor: '#B388FF',
+    borderRadius: 10,
+    paddingVertical: 12,
+    paddingHorizontal: 24,
+    marginBottom: 10,
+  },
+  saveButtonText: {
+    color: '#0A0A0F',
+    fontSize: 12,
+    fontWeight: '900',
+    letterSpacing: 2,
   },
   resetButton: {
     borderWidth: 1,
