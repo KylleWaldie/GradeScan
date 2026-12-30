@@ -1,0 +1,74 @@
+# Local copy of the GradeScan backend and the AWS services it uses.
+#
+#   docker compose up --build     start everything (first run downloads/builds for a few minutes)
+#   docker compose down           stop everything (your data is kept)
+#   docker compose down -v        stop and DELETE the local database and photos
+#
+# Three containers run side by side, each like its own small computer:
+#   db   PostgreSQL      stands in for AWS RDS   -> localhost:5432
+#   s3   Adobe S3Mock    stands in for AWS S3    -> localhost:9090
+#   api  our FastAPI app (built from API/Dockerfile, same as Hugging Face) -> http://localhost:7860/docs
+#
+# Containers find each other by service name: inside Docker, the api reaches the database at "db"
+# and storage at "s3". Your PC reaches them through the ports on the left of each "ports" line.
+#
+# Login: Cognito can't run locally, so DEV_AUTH lets you sign in with "Authorization: Bearer dev-<anything>".
+# The api refuses DEV_AUTH on Hugging Face, so it can't leak into production.
+#
+# Claude (Sonnet grading and Haiku card reading) needs ANTHROPIC_API_KEY. Put it in a file named .env
+# next to this one (it's git-ignored):   ANTHROPIC_API_KEY=sk-ant-...
+# Without it, grading uses the photo model only and /identify is switched off.
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: gradescan
+      POSTGRES_USER: gradescan_admin
+      POSTGRES_PASSWORD: localdev            # local only; the real password lives in AWS Secrets Manager
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data                              # keeps the data between restarts
+      - ./API/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro  # runs once, on a brand-new database
+    healthcheck:                             # lets the api wait until Postgres accepts connections
+      test: ["CMD-SHELL", "pg_isready -U gradescan_admin -d gradescan"]
+      interval: 3s
+      retries: 20
+
+  s3:
+    image: adobe/s3mock:latest
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: gradescan-photos
+      COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT: "true"
+      COM_ADOBE_TESTING_S3MOCK_STORE_ROOT: /home/cnb   # a folder S3Mock's own user owns
+    ports:
+      - "9090:9090"
+    volumes:
+      - s3data:/home/cnb
+
+  api:
+    build: ./API
+    ports:
+      - "7860:7860"
+    environment:
+      DATABASE_URL: postgresql://gradescan_admin:localdev@db:5432/gradescan
+      S3_BUCKET: gradescan-photos
+      S3_ENDPOINT_URL: http://s3:9090                # how the api reaches storage inside Docker
+      S3_PUBLIC_ENDPOINT_URL: http://localhost:9090  # how your browser opens photo links
+      AWS_REGION: us-east-2
+      AWS_ACCESS_KEY_ID: local                       # S3Mock accepts anything; real keys are Space secrets
+      AWS_SECRET_ACCESS_KEY: local
+      DEV_AUTH: "1"
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ${MODEL_DIR_HOST:-../GradeScan App files/model}:/app/model:ro   # model files stay out of the image
+    depends_on:
+      db:
+        condition: service_healthy
+      s3:
+        condition: service_started
+
+volumes:
+  pgdata:
+  s3data:

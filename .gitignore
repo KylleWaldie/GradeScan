@@ -13,3 +13,7 @@ gradescan-494705-9f65c8841439.json
 
 # local Expo state
 .expo/
+
+# local secrets (Docker reads ANTHROPIC_API_KEY from here)
+.env
+.env.*
