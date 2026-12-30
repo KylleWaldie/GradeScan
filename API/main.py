@@ -11,18 +11,22 @@ How a card is graded:
        model's grade is returned on its own.
 
 Endpoints:
-    GET  /         Health check
-    POST /grade    Front photo (required) + back photo (optional) -> grade, range, subscores
-    POST /predict  One photo -> original model only (kept so the current app keeps working)
+    GET  /          Health check (also says which optional features are switched on)
+    POST /grade     Front photo (required) + back photo (optional) -> grade, range, subscores.
+                    Logged-in users can send card_id to save the scan to that card in their collection.
+    POST /identify  Front photo -> what card it is (Claude Haiku reads it, TCGdex finds matches)
+    POST /predict   One photo -> original model only (kept so older app versions keep working)
+    Account, collection and PSA-report endpoints: see collection.py
 
 Settings (Space -> Settings -> Variables and secrets):
-    ANTHROPIC_API_KEY   secret, required for Sonnet
+    ANTHROPIC_API_KEY   secret, required for Sonnet and Haiku
     APP_KEY             secret, optional: if set, requests must send it in the X-App-Key header
-    DAILY_LIMIT         variable, optional: Sonnet grades per device per day (default 20)
+    DAILY_LIMIT         variable, optional: Sonnet grades per user/device per day (default 20)
     GLOBAL_DAILY_LIMIT  variable, optional: Sonnet grades per day for everyone (default 300)
+    Accounts, database and photo storage: see settings.py
 
 Run locally:
-    uvicorn main:app --port 7860
+    docker compose up      (from the repo folder; see docker-compose.yml)
 """
 
 import base64
@@ -30,6 +34,7 @@ import io
 import json
 import os
 import threading
+import uuid
 from datetime import date
 from typing import Dict, List, Optional
 
@@ -39,11 +44,19 @@ import joblib
 import numpy as np
 import torch
 import torch.nn as nn
-from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from pydantic import BaseModel
 from torchvision.models import efficientnet_b0
+
+import catalog
+import settings
+import storage
+from auth import User, optional_user
+from collection import _get_card, router as collection_router
+from db import connect, ensure_user
+from uploads import read_image
 
 # ── App setup ──────────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -54,6 +67,15 @@ app = FastAPI(
 
 # Allow requests from any origin so the React Native app can connect
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.include_router(collection_router)   # /me, /collection, /cards/search
+
+
+@app.on_event("startup")
+def startup():
+    storage.ensure_bucket()   # local S3Mock only; does nothing on AWS
+    print(f"Accounts: {'on' if settings.ACCOUNTS_ENABLED else 'off'}"
+          f"{' (DEV LOGINS ALLOWED)' if settings.DEV_AUTH else ''}, "
+          f"photo storage: {'on' if settings.STORAGE_ENABLED else 'off'}")
 
 # ── Settings ───────────────────────────────────────────────────────────────────
 MODEL_DIR = os.environ.get("MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "model"))
@@ -66,7 +88,6 @@ SONNET_EFFORT = "medium"     # the setting used in the 200-card test
 SONNET_MAX_SIDE = 1568       # photos are shrunk to this many pixels on the long side
 SONNET_TIMEOUT = 60          # seconds before giving up and using the original model alone
 
-MAX_UPLOAD_BYTES = 15 * 1024 * 1024   # 15 MB per photo
 APP_KEY = os.environ.get("APP_KEY")
 DAILY_LIMIT = int(os.environ.get("DAILY_LIMIT", "20"))
 GLOBAL_DAILY_LIMIT = int(os.environ.get("GLOBAL_DAILY_LIMIT", "300"))
@@ -123,25 +144,30 @@ except Exception as e:
     print(f"Error loading models: {e}")
     cnns, rf = [], None
 
-sonnet = None
+# One client for both Claude models: Sonnet grades, Haiku identifies cards
+claude = None
 if os.environ.get("ANTHROPIC_API_KEY"):
     # gzip only: some environments have an old Brotli that breaks the SDK's decoder
-    sonnet = anthropic.Anthropic(timeout=SONNET_TIMEOUT, max_retries=2,
+    claude = anthropic.Anthropic(timeout=SONNET_TIMEOUT, max_retries=2,
                                  default_headers={"Accept-Encoding": "gzip, deflate"})
 else:
-    print("ANTHROPIC_API_KEY is not set: /grade will use the original model only")
+    print("ANTHROPIC_API_KEY is not set: /grade will use the original model only, /identify is off")
 
 
 # ── Usage limits (kept in memory; they reset when the Space restarts) ─────────
 usage_lock = threading.Lock()
-usage = {"day": date.today(), "total": 0, "per_device": {}}
+usage = {"day": date.today(), "total": 0, "per_device": {}, "identify": {}}
+
+
+def _reset_if_new_day():
+    if usage["day"] != date.today():
+        usage.update(day=date.today(), total=0, per_device={}, identify={})
 
 
 def take_sonnet_slot(device: str) -> Optional[str]:
     """Count one Sonnet grade. Returns why it is refused, or None if allowed."""
     with usage_lock:
-        if usage["day"] != date.today():
-            usage.update(day=date.today(), total=0, per_device={})
+        _reset_if_new_day()
         if usage["total"] >= GLOBAL_DAILY_LIMIT:
             return "The daily grading limit for the app has been reached"
         if usage["per_device"].get(device, 0) >= DAILY_LIMIT:
@@ -149,6 +175,23 @@ def take_sonnet_slot(device: str) -> Optional[str]:
         usage["total"] += 1
         usage["per_device"][device] = usage["per_device"].get(device, 0) + 1
         return None
+
+
+def take_identify_slot(device: str) -> bool:
+    """Count one card identification. False if this user/device is over today's limit."""
+    with usage_lock:
+        _reset_if_new_day()
+        if usage["identify"].get(device, 0) >= settings.IDENTIFY_DAILY_LIMIT:
+            return False
+        usage["identify"][device] = usage["identify"].get(device, 0) + 1
+        return True
+
+
+def device_key(user: Optional[User], x_device_id: Optional[str], request: Request) -> str:
+    """Who the daily limits count against: the account if logged in, else the device ID, else the IP."""
+    if user:
+        return f"user:{user.id}"
+    return x_device_id or (request.client.host if request.client else "unknown")
 
 
 def check_app_key(x_app_key: Optional[str]):
@@ -197,7 +240,7 @@ def sonnet_scores(front: np.ndarray, back: Optional[np.ndarray]) -> Dict[str, in
         content += [{"type": "text", "text": "Back of the card:"}, image_block(back)]
     content.append({"type": "text", "text": "Grade this card."})
     try:
-        response = sonnet.messages.create(
+        response = claude.messages.create(
             model=SONNET_MODEL,
             max_tokens=16000,
             system=SONNET_PROMPT,
@@ -237,6 +280,7 @@ class GradeResponse(BaseModel):
     sonnet_used: bool
     note: Optional[str]              # why Sonnet didn't run, or other caveats
     message: str
+    scan_id: Optional[str] = None    # set when the scan was saved to a card in the collection
 
 
 class PredictionResponse(BaseModel):
@@ -251,46 +295,83 @@ class HealthResponse(BaseModel):
     model_loaded: bool
     sonnet_configured: bool
     image_size: List[int]
+    accounts_enabled: bool
+    storage_enabled: bool
 
 
-async def read_upload(file: Optional[UploadFile]) -> Optional[bytes]:
-    if file is None:
+class IdentifyResponse(BaseModel):
+    printed: dict          # what Haiku read on the card (name, number, set_total, ...)
+    matches: List[dict]    # best catalog matches first; empty if nothing fit
+    message: str
+
+
+def save_scan(user: User, card_id: str, front_bytes: bytes, back_bytes: Optional[bytes], result: "GradeResponse"):
+    """Logged-in users who send card_id: store the photos and the grade on that card.
+    Failures here are logged, never shown: the user still gets their grade."""
+    try:
+        with connect() as conn:
+            ensure_user(conn, user.id)
+            card = _get_card(conn, user, card_id)
+            consent = conn.execute("SELECT consent_training FROM users WHERE id = %s", (user.id,)).fetchone()
+            scan_id = uuid.uuid4()
+            prefix = f"{storage.card_prefix(user.id, card['id'])}scans/{scan_id}/"
+            front_key = storage.save_photo(prefix + "front.jpg", front_bytes)
+            back_key = storage.save_photo(prefix + "back.jpg", back_bytes)
+            sub = result.subscores
+            conn.execute("""
+                INSERT INTO scans (id, card_id, front_s3_key, back_s3_key, model_grade, sonnet_grade, final_grade,
+                                   grade_low, grade_high, centering, corners, edges, surface,
+                                   model_version, consent_training)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (scan_id, card["id"], front_key or "", back_key, result.model_grade, result.sonnet_grade,
+                 result.grade, result.grade_low, result.grade_high,
+                 sub.centering if sub else None, sub.corners if sub else None,
+                 sub.edges if sub else None, sub.surface if sub else None,
+                 f"ensemble_v2{'+' + SONNET_MODEL if result.sonnet_used else ''}", consent["consent_training"]))
+        return str(scan_id)
+    except Exception as e:
+        print(f"Could not save scan for {user.id}: {e}")
         return None
-    if file.content_type and not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Files must be images")
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Image is too large (15 MB max)")
-    return data
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
 @app.get("/", response_model=HealthResponse)
 def health_check():
     return HealthResponse(status="ok", model_loaded=bool(cnns) and rf is not None,
-                          sonnet_configured=sonnet is not None, image_size=list(IMAGE_SIZE))
+                          sonnet_configured=claude is not None, image_size=list(IMAGE_SIZE),
+                          accounts_enabled=settings.ACCOUNTS_ENABLED, storage_enabled=settings.STORAGE_ENABLED)
 
 
 @app.post("/grade", response_model=GradeResponse)
-async def grade(request: Request,
-                front: UploadFile = File(...),
-                back: Optional[UploadFile] = File(None),
-                x_app_key: Optional[str] = Header(None),
-                x_device_id: Optional[str] = Header(None)):
-    """Grade a card from its front photo and, ideally, its back photo."""
+def grade(request: Request,
+          front: UploadFile = File(...),
+          back: Optional[UploadFile] = File(None),
+          card_id: Optional[str] = Form(None),
+          x_app_key: Optional[str] = Header(None),
+          x_device_id: Optional[str] = Header(None),
+          user: Optional[User] = Depends(optional_user)):
+    """Grade a card from its front photo and, ideally, its back photo.
+    Logged in + card_id: the scan is saved to that card in the collection."""
     check_app_key(x_app_key)
-    front_img = decode(await read_upload(front))
-    back_bytes = await read_upload(back)
+    if card_id:
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in to save grades to your collection")
+        with connect() as conn:       # check the card is theirs before spending a Sonnet call
+            _get_card(conn, user, card_id)
+    front_bytes = read_image(front)
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Send a photo of the front of the card")
+    back_bytes = read_image(back)
+    front_img = decode(front_bytes)
     back_img = decode(back_bytes) if back_bytes else None
 
     model_grade = int(ensemble_probs(front_img).argmax()) + 1
 
     scores, note = None, None
-    if sonnet is None:
+    if claude is None:
         note = "Detailed grading is not configured; this is the photo model's estimate only"
     else:
-        device = x_device_id or (request.client.host if request.client else "unknown")
-        refused = take_sonnet_slot(device)
+        refused = take_sonnet_slot(device_key(user, x_device_id, request))
         if refused:
             note = refused + "; this is the photo model's estimate only"
         else:
@@ -310,7 +391,7 @@ async def grade(request: Request,
         g = model_grade
         low, high = max(1, g - 2), min(10, g + 2)   # the photo model alone is less certain
 
-    return GradeResponse(
+    result = GradeResponse(
         grade=g, grade_low=low, grade_high=high,
         model_grade=model_grade,
         sonnet_grade=scores["grade"] if scores else None,
@@ -320,13 +401,54 @@ async def grade(request: Request,
         note=note,
         message=f"Estimated PSA grade: {g} (likely {low}-{high})",
     )
+    if user and card_id:
+        result.scan_id = save_scan(user, card_id, front_bytes, back_bytes, result)
+    return result
+
+
+@app.post("/identify", response_model=IdentifyResponse)
+def identify(request: Request,
+             front: UploadFile = File(...),
+             x_app_key: Optional[str] = Header(None),
+             x_device_id: Optional[str] = Header(None),
+             user: Optional[User] = Depends(optional_user)):
+    """Scan to add: which card is this? Returns up to 3 catalog matches for the user to pick from."""
+    check_app_key(x_app_key)
+    if claude is None:
+        raise HTTPException(status_code=503, detail="Card scanning is not configured on this server")
+    front_bytes = read_image(front)
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Send a photo of the front of the card")
+    img = decode(front_bytes)
+    if not take_identify_slot(device_key(user, x_device_id, request)):
+        raise HTTPException(status_code=429, detail="Daily scan limit reached; search for the card by name instead")
+    try:
+        printed = catalog.read_card(claude, image_block(img))
+    except Exception as e:
+        print(f"Identify failed: {e}")
+        raise HTTPException(status_code=502, detail="Couldn't read the card right now; search for it by name instead")
+    try:
+        matches = catalog.match_cards(printed)
+    except Exception as e:
+        print(f"TCGdex lookup failed: {e}")
+        matches = []
+    if matches:
+        message = f"Found {matches[0]['name']} ({matches[0]['set_name']} {matches[0]['number']})"
+    elif printed.get("name"):
+        message = f"Read '{printed['name']}' but couldn't find it in the catalog; search for it by name"
+    else:
+        message = "Couldn't read the card; try a clearer, closer photo"
+    return IdentifyResponse(printed=printed, matches=matches, message=message)
 
 
 @app.post("/predict", response_model=PredictionResponse)
-async def predict(file: UploadFile = File(...), x_app_key: Optional[str] = Header(None)):
-    """One photo, original model only. Same response as before so the current app keeps working."""
+def predict(file: UploadFile = File(...), x_app_key: Optional[str] = Header(None)):
+    """One photo, original model only. Same response as before so older app versions keep working."""
     check_app_key(x_app_key)
-    probs = ensemble_probs(decode(await read_upload(file)))
+    data = read_image(file)
+    if not data:
+        raise HTTPException(status_code=400, detail="Send a photo")
+    probs = ensemble_probs(decode(data))
     grade_probs = sorted(({"grade": g, "probability": round(float(p) * 100, 1)} for g, p in zip(GRADES, probs)),
                          key=lambda x: x["probability"], reverse=True)
     top = grade_probs[0]
