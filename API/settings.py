@@ -33,5 +33,10 @@ IDENTIFY_MODEL = "claude-haiku-5-5"
 IDENTIFY_DAILY_LIMIT = int(os.environ.get("IDENTIFY_DAILY_LIMIT", "100"))   # per user or device per day
 TCGDEX_URL = "https://api.tcgdex.net/v2/en"
 
+# ── Slab prices (eBay Browse API: current PSA listings) ────────────────────────
+EBAY_CLIENT_ID = os.environ.get("EBAY_CLIENT_ID")
+EBAY_CLIENT_SECRET = os.environ.get("EBAY_CLIENT_SECRET")
+
 ACCOUNTS_ENABLED = bool(DATABASE_URL and (COGNITO_USER_POOL_ID and COGNITO_CLIENT_ID or DEV_AUTH))
 STORAGE_ENABLED = bool(S3_BUCKET)
+PRICES_ENABLED = bool(EBAY_CLIENT_ID and EBAY_CLIENT_SECRET)

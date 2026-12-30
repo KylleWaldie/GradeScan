@@ -1,7 +1,7 @@
-// One card: photos, status, grading history, PSA report, notes, delete.
+// One card: photos, status, grading history, PSA report, prices, notes, delete.
 import { router, Stack, useFocusEffect, useLocalSearchParams } from 'expo-router';
-import { useCallback, useState } from 'react';
-import { ActivityIndicator, Platform, Text, View } from 'react-native';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Linking, Platform, Pressable, Text, View } from 'react-native';
 
 import {
   Box, Button, CardImage, Chip, ErrorBox, Field, GradeBadge, Screen, SectionTitle, StatusPill, styles as ui,
@@ -9,13 +9,14 @@ import {
 import { api, appendImage } from '@/lib/api';
 import { confirmAction, getPhoto } from '@/lib/photos';
 import { colors, STATUS_LABELS, type CardStatus } from '@/lib/theme';
-import type { CardDetail } from '@/lib/types';
+import type { CardDetail, PsaPrices } from '@/lib/types';
 
 const STATUSES: CardStatus[] = ['raw', 'sent_to_psa', 'graded'];
 const PRICE_LABELS: Record<string, string> = {
   normal: 'Normal', holofoil: 'Holo', reverseHolofoil: 'Reverse holo', '1stEditionHolofoil': '1st Ed. holo',
   '1stEditionNormal': '1st Ed.', unlimitedHolofoil: 'Unlimited holo', unlimited: 'Unlimited',
 };
+const money = (n: number) => '$' + n.toLocaleString(undefined, { minimumFractionDigits: n < 100 ? 2 : 0, maximumFractionDigits: n < 100 ? 2 : 0 });
 const shortDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 
 export default function CardScreen() {
@@ -206,6 +207,13 @@ export default function CardScreen() {
         </>
       )}
 
+      {/* Slab prices */}
+      <SlabPrices
+        cardId={card.id}
+        // The grades that matter for this card: the real one if reported, else the estimate's range
+        focus={psa ? [psa.psa_grade] : latest ? range(latest.grade_low ?? latest.final_grade, latest.grade_high ?? latest.final_grade) : []}
+      />
+
       {/* Notes */}
       <SectionTitle>NOTES</SectionTitle>
       <Field label="" value={notes} onChangeText={setNotes} multiline placeholder="Where you bought it, condition, anything else"
@@ -214,5 +222,66 @@ export default function CardScreen() {
 
       <Button kind="danger" label="Delete card" onPress={remove} loading={busy === 'delete'} style={{ marginTop: 20 }} />
     </Screen>
+  );
+}
+
+const range = (low: number, high: number) => Array.from({ length: high - low + 1 }, (_, i) => low + i);
+
+/** PSA slab prices from current eBay listings. Shows the card's own grades first; the rest on request. */
+function SlabPrices({ cardId, focus }: { cardId: string; focus: number[] }) {
+  const [data, setData] = useState<PsaPrices | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [showAll, setShowAll] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    api<PsaPrices>('/collection/' + cardId + '/psa-prices', { timeoutMs: 30000 })
+      .then(d => { if (live) setData(d); })
+      .catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
+  }, [cardId]);
+
+  if (failed) return null;     // prices are extra: if eBay is down, the section just isn't shown
+
+  const focused = data?.grades.filter(g => focus.includes(g.grade)) ?? [];
+  const shown = showAll || focused.length === 0 ? data?.grades ?? [] : focused;
+  const hidden = (data?.grades.length ?? 0) - shown.length;
+
+  return (
+    <>
+      <SectionTitle>PSA SLAB PRICES (EBAY)</SectionTitle>
+      <Box>
+        {!data ? (
+          <ActivityIndicator color={colors.accent} />
+        ) : data.grades.length === 0 ? (
+          <Text style={ui.muted}>No PSA copies of this card listed on eBay right now.</Text>
+        ) : (
+          <>
+            {shown.map(g => (
+              <View key={g.grade} style={[ui.row, { justifyContent: 'space-between', paddingVertical: 4 }]}>
+                <GradeBadge grade={g.grade} />
+                <Text style={[ui.dim, { flex: 1, marginLeft: 10 }]}>
+                  {g.count} listed · {money(g.low)}–{money(g.high)}
+                </Text>
+                <Text style={{ color: focus.includes(g.grade) ? colors.accent : colors.text, fontWeight: '800' }}>
+                  {money(g.median)}
+                </Text>
+              </View>
+            ))}
+            {hidden > 0 && (
+              <Pressable onPress={() => setShowAll(true)}>
+                <Text style={{ color: colors.accent, fontWeight: '700', marginTop: 8 }}>Show all grades ({hidden} more)</Text>
+              </Pressable>
+            )}
+            <Text style={[ui.dim, { marginTop: 10 }]}>
+              Typical asking price of PSA copies listed on eBay right now (Buy It Now, US). Sold prices are usually a bit lower.
+            </Text>
+            <Pressable onPress={() => Linking.openURL(data.search_url)}>
+              <Text style={{ color: colors.accent, fontWeight: '700', marginTop: 8 }}>See the listings on eBay ›</Text>
+            </Pressable>
+          </>
+        )}
+      </Box>
+    </>
   );
 }

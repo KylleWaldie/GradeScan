@@ -11,6 +11,7 @@ Account, collection and PSA-report endpoints. All of them need a logged-in user.
     PATCH  /collection/{id}             change status (raw / sent_to_psa / graded), variant or notes
     DELETE /collection/{id}             remove a card and its photos
     POST   /collection/{id}/report      report the real PSA grade (cert number + grade)
+    GET    /collection/{id}/psa-prices  what PSA slabs of this card are listed for on eBay, by grade
 
     GET    /cards/search?q=&number=&set=  search the TCGdex catalog (no login needed)
 
@@ -29,6 +30,7 @@ from psycopg import errors as pg_errors
 from pydantic import BaseModel, Field
 
 import catalog
+import prices
 import settings
 import storage
 from auth import User, require_user
@@ -266,6 +268,21 @@ def report_grade(card_id: str,
         conn.execute("UPDATE cards SET status = 'graded' WHERE id = %s", (card["id"],))
     return {"cert_number": report["cert_number"], "psa_grade": float(report["psa_grade"]),
             "verified": report["verified"], "card_status": "graded"}
+
+
+@router.get("/collection/{card_id}/psa-prices")
+def psa_prices(card_id: str, user: User = Depends(require_user)):
+    """PSA slab prices for the card, from current eBay listings (see prices.py). Kept for 12 hours."""
+    with connect() as conn:
+        card = _get_card(conn, user, card_id)
+    try:
+        return prices.psa_prices(card["name"], card["set_name"], card["number"], card["variant"])
+    except prices.PricesUnavailable as e:
+        print(f"Slab prices failed: {e}")
+        raise HTTPException(status_code=503, detail="Slab prices are unavailable right now")
+    except Exception as e:      # eBay down or slow: the rest of the card page still works
+        print(f"Slab prices failed: {e!r}")
+        raise HTTPException(status_code=503, detail="Slab prices are unavailable right now")
 
 
 # ── Catalog search (no login needed) ───────────────────────────────────────────

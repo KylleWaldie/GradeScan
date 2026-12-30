@@ -96,3 +96,13 @@ export type Me = {
   created_at: string;
   card_count: number;
 };
+
+/** PSA slab prices from current eBay listings (GET /collection/{id}/psa-prices) */
+export type PsaPrice = { grade: number; median: number; low: number; high: number; count: number };
+export type PsaPrices = {
+  grades: PsaPrice[];          // highest grade first; grades with too few listings are left out
+  listings_checked: number;
+  source: string;
+  search_url: string;
+  updated_at: string;
+};

@@ -23,7 +23,7 @@ Settings (Space -> Settings -> Variables and secrets):
     APP_KEY             secret, optional: if set, requests must send it in the X-App-Key header
     DAILY_LIMIT         variable, optional: Sonnet grades per user/device per day (default 20)
     GLOBAL_DAILY_LIMIT  variable, optional: Sonnet grades per day for everyone (default 300)
-    Accounts, database and photo storage: see settings.py
+    Accounts, database, photo storage and slab prices: see settings.py
 
 Run locally:
     docker compose up      (from the repo folder; see docker-compose.yml)
@@ -34,7 +34,9 @@ import io
 import json
 import os
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from typing import Dict, List, Optional
 
@@ -75,7 +77,8 @@ def startup():
     storage.ensure_bucket()   # local S3Mock only; does nothing on AWS
     print(f"Accounts: {'on' if settings.ACCOUNTS_ENABLED else 'off'}"
           f"{' (DEV LOGINS ALLOWED)' if settings.DEV_AUTH else ''}, "
-          f"photo storage: {'on' if settings.STORAGE_ENABLED else 'off'}")
+          f"photo storage: {'on' if settings.STORAGE_ENABLED else 'off'}, "
+          f"slab prices: {'on' if settings.PRICES_ENABLED else 'off'}")
 
 # ── Settings ───────────────────────────────────────────────────────────────────
 MODEL_DIR = os.environ.get("MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "model"))
@@ -152,6 +155,10 @@ if os.environ.get("ANTHROPIC_API_KEY"):
                                  default_headers={"Accept-Encoding": "gzip, deflate"})
 else:
     print("ANTHROPIC_API_KEY is not set: /grade will use the original model only, /identify is off")
+
+
+# Runs the photo model alongside the Sonnet call (2 workers: two grades can overlap)
+_workers = ThreadPoolExecutor(max_workers=2)
 
 
 # ── Usage limits (kept in memory; they reset when the Space restarts) ─────────
@@ -297,6 +304,7 @@ class HealthResponse(BaseModel):
     image_size: List[int]
     accounts_enabled: bool
     storage_enabled: bool
+    prices_enabled: bool
 
 
 class IdentifyResponse(BaseModel):
@@ -339,7 +347,8 @@ def save_scan(user: User, card_id: str, front_bytes: bytes, back_bytes: Optional
 def health_check():
     return HealthResponse(status="ok", model_loaded=bool(cnns) and rf is not None,
                           sonnet_configured=claude is not None, image_size=list(IMAGE_SIZE),
-                          accounts_enabled=settings.ACCOUNTS_ENABLED, storage_enabled=settings.STORAGE_ENABLED)
+                          accounts_enabled=settings.ACCOUNTS_ENABLED, storage_enabled=settings.STORAGE_ENABLED,
+                          prices_enabled=settings.PRICES_ENABLED)
 
 
 @app.post("/grade", response_model=GradeResponse)
@@ -362,12 +371,14 @@ def grade(request: Request,
     if not front_bytes:
         raise HTTPException(status_code=400, detail="Send a photo of the front of the card")
     back_bytes = read_image(back)
+    t_start = time.perf_counter()
     front_img = decode(front_bytes)
     back_img = decode(back_bytes) if back_bytes else None
 
-    model_grade = int(ensemble_probs(front_img).argmax()) + 1
+    # The photo model runs in a background thread while Sonnet is asked, so the two overlap
+    model_future = _workers.submit(ensemble_probs, front_img)
 
-    scores, note = None, None
+    scores, note, t_sonnet = None, None, 0.0
     if claude is None:
         note = "Detailed grading is not configured; this is the photo model's estimate only"
     else:
@@ -375,11 +386,17 @@ def grade(request: Request,
         if refused:
             note = refused + "; this is the photo model's estimate only"
         else:
+            t0 = time.perf_counter()
             try:
                 scores = sonnet_scores(front_img, back_img)
             except Exception as e:
                 print(f"Sonnet failed: {e}")
                 note = "Detailed grading is unavailable right now; this is the photo model's estimate only"
+            t_sonnet = time.perf_counter() - t0
+
+    model_grade = int(model_future.result().argmax()) + 1
+    print(f"Graded in {time.perf_counter() - t_start:.1f}s (Sonnet {t_sonnet:.1f}s), "
+          f"photos {len(front_bytes) // 1024}+{len(back_bytes or b'') // 1024} KB")
 
     if scores:
         g = int(np.clip(np.floor((model_grade + scores["grade"]) / 2 + 0.5), 1, 10))

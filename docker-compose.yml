@@ -63,6 +63,8 @@ services:
       COGNITO_CLIENT_ID: 6kfg80vhdjjo8vggu48k3dltev
       DEV_AUTH: "1"                                  # still allows dev-<name> logins locally
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      EBAY_CLIENT_ID: ${EBAY_CLIENT_ID:-}             # slab prices; also read from the .env file
+      EBAY_CLIENT_SECRET: ${EBAY_CLIENT_SECRET:-}
     volumes:
       - ${MODEL_DIR_HOST:-../GradeScan App files/model}:/app/model:ro   # model files stay out of the image
     depends_on:
